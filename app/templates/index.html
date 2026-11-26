@@ -20,6 +20,7 @@
       <span id="db-chip" class="chip chip-unknown">数据库：检测中…</span>
       <span id="worker-chip" class="chip chip-unknown">执行器：检测中…</span>
       <span class="chip chip-muted">自动刷新 1.5s</span>
+      <a class="chip chip-link" href="#archive-card" data-testid="archive-entry">📦 历史订单归档入口</a>
     </div>
   </div>
 </header>
@@ -127,6 +128,114 @@
     <div class="commands-wrap">
       <h3>操作记录（ops_command）</h3>
       <ul id="command-log" class="command-log" data-testid="command-log"></ul>
+    </div>
+  </section>
+
+  <!-- ===================== 历史订单归档 ===================== -->
+  <section class="card archive-card" id="archive-card" data-testid="archive-card">
+    <h2><span class="step">3</span>历史订单归档</h2>
+    <p class="hint">
+      选择订单<strong>创建时间范围</strong>，可预览<strong>最多 100 笔最早创建的已完成订单</strong>，
+      清单显示<strong>订单号</strong>与<strong>批号</strong>。预览不会锁定或移走订单，因此不同批号可能预览到同一笔。
+      确认后，清单中的订单在<strong>同一个数据库事务</strong>内原样写入归档表并从主表删除；
+      若其中任何一笔已被另一批号移走，会列出全部<strong>冲突订单</strong>且整批不动。
+      同一批号重复/并发确认只会归档一次；刷新页面后凭原批号再次确认，仍会返回原先归档的订单号。
+    </p>
+
+    <div class="archive-form">
+      <div class="field">
+        <label for="archive-batch-no">批号 / 批次号（batch_no，同批号幂等）</label>
+        <div class="btn-row">
+          <input id="archive-batch-no" data-testid="archive-batch-no"
+                 aria-label="批号 批次号 batch_no"
+                 class="input" type="text" autocomplete="off" spellcheck="false"
+                 placeholder="例如 ARC-20261126-001">
+          <button type="button" id="btn-archive-gen-batch"
+                  data-testid="archive-gen-batch" class="btn btn-ghost btn-sm">换一个批号</button>
+        </div>
+      </div>
+      <div class="field">
+        <label for="archive-start">开始时间（订单创建时间范围 · 起）</label>
+        <input id="archive-start" data-testid="archive-start"
+               aria-label="订单创建时间范围 开始时间 start_at"
+               class="input" type="text" inputmode="numeric" autocomplete="off"
+               placeholder="YYYY-MM-DD 或 YYYY-MM-DDTHH:mm:ss" value="2000-01-01T00:00:00">
+      </div>
+      <div class="field">
+        <label for="archive-end">结束时间（订单创建时间范围 · 止，含当天）</label>
+        <input id="archive-end" data-testid="archive-end"
+               aria-label="订单创建时间范围 结束时间 end_at"
+               class="input" type="text" inputmode="numeric" autocomplete="off"
+               placeholder="YYYY-MM-DD 或 YYYY-MM-DDTHH:mm:ss" value="2099-12-31T23:59:59">
+      </div>
+      <div class="field field-actions">
+        <button id="btn-archive-preview" data-testid="archive-preview" class="btn btn-primary">
+          预览最早 100 笔已完成订单
+        </button>
+        <button id="btn-archive-confirm" data-testid="archive-confirm" class="btn btn-success">
+          确认归档
+        </button>
+        <button id="btn-archive-replay" data-testid="archive-replay" class="btn btn-ghost">
+          凭批号查询 / 再次确认
+        </button>
+      </div>
+    </div>
+
+    <div id="archive-message" class="archive-message" data-testid="archive-message" role="status"></div>
+
+    <div id="archive-conflicts" class="archive-conflicts hidden" data-testid="archive-conflicts">
+      <h3>⚠️ 冲突订单（以下订单已被其它批次移走，本批整批未动）</h3>
+      <div class="table-wrap">
+        <table id="archive-conflict-table" data-testid="archive-conflict-table">
+          <thead>
+          <tr>
+            <th>订单号</th><th>订单 ID</th><th>已归档到的批号</th><th>归档时间</th><th>原因</th>
+          </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="archive-preview-panel" class="archive-preview-panel" data-testid="archive-preview-panel">
+      <h3>预览清单 <span id="archive-preview-summary" class="hint-inline" data-testid="archive-preview-summary"></span></h3>
+      <div class="table-wrap">
+        <table id="archive-preview-table" data-testid="archive-preview-table">
+          <thead>
+          <tr>
+            <th>订单号</th><th>批号</th><th>ID</th><th>客户</th><th class="num">金额</th>
+            <th>状态</th><th>创建时间（最早优先）</th>
+          </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div id="archive-result" class="archive-result hidden" data-testid="archive-result">
+      <h3 id="archive-result-title" data-testid="archive-result-title">归档结果</h3>
+      <div id="archive-result-meta" class="archive-result-meta" data-testid="archive-result-meta"></div>
+      <div class="table-wrap">
+        <table id="archive-result-table" data-testid="archive-result-table">
+          <thead>
+          <tr><th>订单号</th><th>批号</th><th>ID</th><th>创建时间</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="archive-batches-wrap">
+      <h3>最近成功归档批次</h3>
+      <div class="table-wrap">
+        <table id="archive-batches-table" data-testid="archive-batches-table">
+          <thead>
+          <tr><th>批号</th><th class="num">订单数</th><th>确认时间</th><th>订单号（原始清单）</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <p class="hint">归档表 orders_archive 累计归档：<strong id="archive-total-count" data-testid="archive-total-count">-</strong> 笔。</p>
     </div>
   </section>
 </main>

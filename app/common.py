@@ -101,12 +101,93 @@ CREATE TABLE IF NOT EXISTS ops_meta (
     value      JSONB NOT NULL DEFAULT '{}'::jsonb,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- ---------------------------------------------------------------------------
+-- 历史订单归档（与 db/init.sql 保持一致；Web/Worker 启动时兜底创建）
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS orders_archive (
+    archive_id    BIGSERIAL PRIMARY KEY,
+    id            BIGINT NOT NULL,
+    order_no      TEXT NOT NULL,
+    customer_name TEXT NOT NULL,
+    amount        NUMERIC(12, 2) NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'created',
+    remark        TEXT,
+    created_at    TIMESTAMPTZ NOT NULL,
+    batch_no      TEXT NOT NULL,
+    archived_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_orders_archive_id
+    ON orders_archive (id);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_orders_archive_order_no
+    ON orders_archive (order_no);
+CREATE INDEX IF NOT EXISTS idx_orders_archive_batch
+    ON orders_archive (batch_no);
+CREATE INDEX IF NOT EXISTS idx_orders_archive_created_at
+    ON orders_archive (created_at);
+
+CREATE TABLE IF NOT EXISTS archive_batch (
+    batch_no      TEXT PRIMARY KEY,
+    status        TEXT NOT NULL DEFAULT 'done',
+    range_start   TIMESTAMPTZ,
+    range_end     TIMESTAMPTZ,
+    order_count   INTEGER NOT NULL DEFAULT 0,
+    order_ids     JSONB NOT NULL DEFAULT '[]'::jsonb,
+    order_nos     JSONB NOT NULL DEFAULT '[]'::jsonb,
+    result        JSONB,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    confirmed_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS archive_preview (
+    batch_no     TEXT PRIMARY KEY,
+    range_start  TIMESTAMPTZ,
+    range_end    TIMESTAMPTZ,
+    order_ids    JSONB NOT NULL DEFAULT '[]'::jsonb,
+    order_nos    JSONB NOT NULL DEFAULT '[]'::jsonb,
+    manifest     JSONB,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE OR REPLACE VIEW archived_orders AS
+    SELECT archive_id, id, order_no, customer_name, amount, status,
+           remark, created_at, batch_no, archived_at
+      FROM orders_archive;
+CREATE OR REPLACE VIEW order_archive AS
+    SELECT archive_id, id, order_no, customer_name, amount, status,
+           remark, created_at, batch_no, archived_at
+      FROM orders_archive;
+CREATE OR REPLACE VIEW orders_archived AS
+    SELECT archive_id, id, order_no, customer_name, amount, status,
+           remark, created_at, batch_no, archived_at
+      FROM orders_archive;
+CREATE OR REPLACE VIEW order_archives AS
+    SELECT archive_id, id, order_no, customer_name, amount, status,
+           remark, created_at, batch_no, archived_at
+      FROM orders_archive;
 """
+
+
+# Arbitrary signed-bigint key serializing schema bootstrap across gunicorn
+# workers and the separate worker/web containers.
+SCHEMA_LOCK_KEY = 739182736450192837
 
 
 def ensure_schema(conn) -> None:
     with conn.cursor() as cur:
-        cur.execute(SCHEMA_SQL)
+        # Session-level advisory lock on THIS connection: concurrent boots run
+        # the IF NOT EXISTS / CREATE OR REPLACE DDL one at a time, avoiding
+        # catalog "tuple concurrently updated" races.  Released explicitly and
+        # automatically when the connection closes.
+        cur.execute("SELECT pg_advisory_lock(%s)", (SCHEMA_LOCK_KEY,))
+        try:
+            cur.execute(SCHEMA_SQL)
+        finally:
+            try:
+                cur.execute("SELECT pg_advisory_unlock(%s)", (SCHEMA_LOCK_KEY,))
+            except Exception:  # noqa: BLE001 - closing conn releases it anyway
+                pass
     conn.commit()
 
 
@@ -296,6 +377,8 @@ def collect_status(conn=None) -> dict:
             )
             recent = [dict(r) for r in cur.fetchall()]
 
+            archive_view = _fetch_archive_summary(cur)
+
             cur.execute("SELECT version() AS v")
             version = cur.fetchone()["v"]
 
@@ -331,6 +414,7 @@ def collect_status(conn=None) -> dict:
             "worker": worker,
             "order_count": order_count,
             "recent_orders": recent,
+            "archive": archive_view,
             "server_time": datetime.now(timezone.utc).isoformat(),
         }
     finally:
@@ -445,3 +529,40 @@ def _round(v, nd=2):
     if v is None:
         return None
     return round(float(v), nd)
+
+
+def _fetch_archive_summary(cur) -> dict:
+    """Best-effort archive overview for the status snapshot."""
+    empty = {"archive_count": 0, "batch_count": 0, "recent_batches": []}
+    try:
+        # Savepoint so a missing/old archive relation cannot poison the
+        # caller's transaction and break the rest of the status snapshot.
+        cur.execute("SAVEPOINT archive_summary_sp")
+        cur.execute("SELECT count(*)::bigint AS n FROM orders_archive")
+        archive_count = int(cur.fetchone()["n"])
+        cur.execute("SELECT count(*)::bigint AS n FROM archive_batch")
+        batch_count = int(cur.fetchone()["n"])
+        cur.execute(
+            """
+            SELECT batch_no, status, order_count,
+                   order_nos,
+                   to_char(confirmed_at, 'YYYY-MM-DD HH24:MI:SS') AS confirmed_text,
+                   confirmed_at::text AS confirmed_at
+              FROM archive_batch
+             ORDER BY confirmed_at DESC
+             LIMIT 8
+            """
+        )
+        batches = [dict(r) for r in cur.fetchall()]
+        cur.execute("RELEASE SAVEPOINT archive_summary_sp")
+        return {
+            "archive_count": archive_count,
+            "batch_count": batch_count,
+            "recent_batches": batches,
+        }
+    except Exception:  # noqa: BLE001 - archive tables optional in old snapshots
+        try:
+            cur.execute("ROLLBACK TO SAVEPOINT archive_summary_sp")
+        except Exception:  # noqa: BLE001
+            pass
+        return empty

@@ -64,6 +64,58 @@ docker compose exec db psql -U orders -d ordersdb -c \
    暂留事务和构建连接由独立的 `worker` 服务持有，因此只 `restart web` 时，
    暂留事务不会断、构建不会停，刷新后 PID 保持不变。
 
+## 历史订单归档（第 3 区「历史订单归档」）
+
+值班员在运维页底部（或点右上角「📦 历史订单归档入口」/ 访问 `/archive`）：
+
+1. 填写**批号**（页面会自动生成，可改），选择订单**创建时间范围**（支持
+   `YYYY-MM-DD` 或完整 ISO 时间；结束日期只填日期时含当天）。
+2. 点「预览最早 100 笔已完成订单」：只读查询 `status='done'`，按
+   `created_at ASC, id ASC` 取最多 100 笔，表格显示**订单号 / 批号**。
+   预览不锁单、不搬数据，并把该批号对应的清单暂存到 `archive_preview`，
+   因此**不同批号可以预览到同一笔订单**。
+3. 点「确认归档」：后端在**同一个数据库事务**内
+   `INSERT INTO orders_archive ... SELECT`（id、order_no、金额、created_at
+   等业务列**原样复制**，另加 `batch_no / archived_at`）并
+   `DELETE FROM orders`，同时写 `archive_batch`。任一步失败都会
+   `ROLLBACK`，两张表的改动一起撤销。
+
+并发与冲突保证（均由 PostgreSQL 原生机制实现，web 无状态、多 worker 也成立）：
+
+- **同批号只归档一次**：确认前先取
+  `pg_advisory_xact_lock(hashtextextended('order-archive-batch:'||batch_no,0))`，
+  并发的同批号请求串行；第一个完成搬移并写 `archive_batch`，其余请求以及
+  刷新页面后的再次确认都直接**幂等返回原先的订单号**。
+- **冲突整批不动**：确认时按 id 升序 `SELECT ... FOR UPDATE` 锁定清单行。
+  若其中任何一笔已被另一批号归档（主表中不存在），返回 `409 ARCHIVE_CONFLICT`
+  并列出每笔冲突订单及已归档到的批号，随后回滚，**本批一行都不写**。
+  仅凭批号确认时，冲突判定使用 `archive_preview` 中该批号当初的预览清单，
+  不会重新挑单来回避冲突。
+- **无共同订单的批次可并行**：不同批号的 advisory key 不同，且只锁各自的
+  订单行（统一按 id 升序加锁避免死锁），清单不相交的批次互不阻塞；
+  归档只触碰这百余行旧订单，新订单的插入/提交照常毫秒级成功。
+
+新增表：`orders_archive`（归档主表，`id` / `order_no` 各有唯一索引，
+一笔订单至多归档一次）、`archive_batch`（批号成功记录与原始清单/结果）、
+`archive_preview`（批号对应的预览清单）；另附 `archived_orders`、`order_archive`、
+`orders_archived`、`order_archives` 视图作为常见命名别名（简单视图，可直接 SELECT）。
+以上表/视图由 `db/init.sql` 与 web/worker 启动时的 `ensure_schema()` 兜底创建。
+
+### 归档 JSON API（路径提供多种命名别名）
+
+| 方法 | 路径（主） | 说明 |
+| --- | --- | --- |
+| GET/POST | `/api/archive/preview` | 入参 `batch_no?`、`start_at/start_date/from`、`end_at/end_date/to`、`status?`、`limit?`(≤100)；返回最早最多 100 笔 `done` 订单 |
+| POST | `/api/archive/confirm` | 入参 `batch_no`，可选 `orders:[{id,order_no}]` / `order_nos` / `ids`；不带清单时用该批号的预览清单，再否则按时间范围现取。成功 `200`，冲突 `409 ARCHIVE_CONFLICT`（含 `conflicts`），写库失败 `500 ARCHIVE_WRITE_FAILED`（已回滚） |
+| GET/POST | `/api/archive/status?batch_no=` | 按批号读取原先成功归档的清单（刷新后重放） |
+| GET | `/api/archive/batch/<batch_no>` | 同上，路径参数版本 |
+| GET | `/api/archive/batches` | 最近成功批次 |
+
+兼容别名：`/api/archives/preview|confirm`、`/api/orders/archive/preview|confirm`、
+`/api/order_archive/preview|confirm`、`/api/archive`（POST，可带
+`"action":"preview"` 区分预览）等；响应同时给出 `batchNo/orderNos/conflict_orders`
+等驼峰/近义字段。
+
 ## 架构
 
 ```
@@ -96,6 +148,9 @@ docker compose exec db psql -U orders -d ordersdb -c \
 | POST | `/api/index/retry` | 重试；残留未清理时 `409 CLEANUP_REQUIRED` |
 | POST | `/api/index/cancel` | `pg_cancel_backend` 取消在途构建 |
 | POST | `/api/index/cleanup` | 清理无效索引；构建中 `409 BUILD_IN_PROGRESS`，有效索引 `409 INDEX_VALID` |
+| GET/POST | `/api/archive/preview` | 历史订单归档预览：时间范围内最多 100 笔最早创建的已完成订单 |
+| POST | `/api/archive/confirm` | 整批事务搬移；冲突 `409 ARCHIVE_CONFLICT` 整批不动；同批号幂等重放 |
+| GET/POST | `/api/archive/status` · `/api/archive/batch/<no>` | 凭批号查询原先成功归档的订单号 |
 
 ## 为什么取消/失败后会有无效索引？
 

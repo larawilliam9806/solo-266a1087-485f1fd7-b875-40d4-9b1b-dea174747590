@@ -157,6 +157,7 @@
     renderCommands(s);
     renderOrders(s);
     renderButtons(s);
+    renderArchiveSummary(s.archive);
     $("raw-json").textContent = JSON.stringify(s, null, 2);
   }
 
@@ -406,6 +407,276 @@
   }
 
   // -------------------------------------------------------------------------
+  // Historical order archive
+  // -------------------------------------------------------------------------
+
+  var archivePreviewData = null;
+  var archiveBusy = false;
+
+  function genBatchNo() {
+    var d = new Date();
+    function p2(n) { return String(n).padStart(2, "0"); }
+    var stamp = "" + d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate()) +
+      "-" + p2(d.getHours()) + p2(d.getMinutes()) + p2(d.getSeconds());
+    var rand = Math.random().toString(36).slice(2, 6).toUpperCase();
+    return "ARC-" + stamp + "-" + rand;
+  }
+
+  function archiveRangeBody(extra) {
+    var body = {
+      batch_no: $("archive-batch-no").value.trim(),
+      start_at: $("archive-start").value || null,
+      end_at: $("archive-end").value || null
+    };
+    if (extra) Object.keys(extra).forEach(function (k) { body[k] = extra[k]; });
+    return body;
+  }
+
+  function setArchiveBusy(busy) {
+    archiveBusy = busy;
+    ["btn-archive-preview", "btn-archive-confirm", "btn-archive-replay",
+      "btn-archive-gen-batch"].forEach(function (id) {
+      var b = $(id);
+      if (b) b.disabled = busy;
+    });
+  }
+
+  function archiveMessage(kind, html) {
+    var box = $("archive-message");
+    if (!html) { box.innerHTML = ""; return; }
+    box.innerHTML = '<div class="msg-' + kind + '" data-testid="archive-message-' +
+      kind + '">' + html + "</div>";
+  }
+
+  function hideConflicts() {
+    $("archive-conflicts").classList.add("hidden");
+    $("archive-conflict-table").querySelector("tbody").innerHTML = "";
+  }
+
+  function renderArchivePreview(data) {
+    archivePreviewData = data;
+    var tb = $("archive-preview-table").querySelector("tbody");
+    var orders = data.orders || data.items || [];
+    var batchNo = ($("archive-batch-no").value || "").trim() || data.batch_no || "";
+    $("archive-preview-summary").textContent =
+      "共 " + orders.length + " 笔" +
+      (data.total_count !== undefined && data.total_count !== null
+        ? "（范围内已完成订单总计 " + data.total_count + " 笔" +
+          (data.has_more ? "，仅预览最早的 " + orders.length + " 笔" : "") + "）"
+        : "");
+    if (!orders.length) {
+      tb.innerHTML = '<tr><td colspan="7" style="text-align:center;color:#94a3b8">' +
+        "该时间范围内没有已完成（done）订单</td></tr>";
+      return;
+    }
+    tb.innerHTML = orders.map(function (o) {
+      return '<tr data-testid="archive-preview-row" data-order-no="' + esc(o.order_no) + '">' +
+        '<td class="archive-order-no" data-testid="archive-preview-order-no"><code>' + esc(o.order_no) + "</code></td>" +
+        '<td data-testid="archive-preview-batch-no"><span class="batch-pill">' + esc(batchNo) + "</span></td>" +
+        "<td>" + esc(o.id) + "</td>" +
+        "<td>" + esc(o.customer_name) + "</td>" +
+        '<td class="num">' + fmtMoney(o.amount) + "</td>" +
+        "<td>" + esc(o.status) + "</td>" +
+        "<td>" + esc((o.created_at || "").replace("T", " ").slice(0, 19)) + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  function renderConflicts(data) {
+    var panel = $("archive-conflicts");
+    var tb = $("archive-conflict-table").querySelector("tbody");
+    var conflicts = data.conflicts || data.conflict_orders ||
+      (data.error && data.error.conflicts) || [];
+    panel.classList.remove("hidden");
+    tb.innerHTML = conflicts.map(function (c) {
+      var batch = c.batch_no || c.archived_by_batch || c.archived_by_batch_no || "";
+      return '<tr class="conflict-row" data-testid="archive-conflict-row" data-order-no="' +
+        esc(c.order_no || "") + '">' +
+        '<td class="archive-order-no" data-testid="archive-conflict-order-no"><code>' +
+          esc(c.order_no || ("#" + c.id)) + "</code></td>" +
+        "<td>" + esc(c.id == null ? "" : c.id) + "</td>" +
+        '<td data-testid="archive-conflict-batch">' +
+          (batch ? '<span class="conflict-batch-pill">' + esc(batch) + "</span>" : "—") + "</td>" +
+        "<td>" + esc((c.archived_at || "").replace("T", " ").slice(0, 19)) + "</td>" +
+        "<td>" + esc(c.message || c.reason || "已不在主表") + "</td>" +
+        "</tr>";
+    }).join("");
+    try { panel.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch (e) { /* noop */ }
+  }
+
+  function renderArchiveResult(data) {
+    var panel = $("archive-result");
+    var tb = $("archive-result-table").querySelector("tbody");
+    var orders = data.orders || data.archived_orders || data.items || [];
+    if ((!orders || !orders.length) && (data.order_nos || []).length) {
+      orders = data.order_nos.map(function (no) {
+        return { order_no: no, batch_no: data.batch_no };
+      });
+    }
+    var idem = !!(data.idempotent || data.already_archived || data.reused);
+    panel.classList.remove("hidden");
+    panel.classList.toggle("idempotent", idem);
+    $("archive-result-title").textContent = idem
+      ? "✅ 该批号已归档过 · 返回原始订单清单（未重复归档）"
+      : "✅ 归档成功 · 已整批移入归档表并从主表移除";
+    $("archive-result-meta").innerHTML =
+      '<span class="pill" data-testid="archive-result-batch">批号 ' + esc(data.batch_no || "") + "</span>" +
+      '<span class="pill" data-testid="archive-result-count">' + (data.count != null ? data.count : orders.length) + " 笔</span>" +
+      (idem ? '<span class="pill">幂等返回 / 刷新后可凭批号再次查看</span>' : "");
+    tb.innerHTML = orders.map(function (o) {
+      var bno = o.batch_no || data.batch_no || "";
+      return '<tr class="row-archived" data-testid="archive-result-row" data-order-no="' +
+        esc(o.order_no) + '">' +
+        '<td class="archive-order-no" data-testid="archive-result-order-no"><code>' + esc(o.order_no) + "</code></td>" +
+        '<td data-testid="archive-result-batch-no"><span class="batch-pill">' + esc(bno) + "</span></td>" +
+        "<td>" + esc(o.id == null ? "" : o.id) + "</td>" +
+        "<td>" + esc((o.created_at || "").replace("T", " ").slice(0, 19)) + "</td>" +
+        "</tr>";
+    }).join("");
+    try { panel.scrollIntoView({ behavior: "smooth", block: "nearest" }); } catch (e) { /* noop */ }
+  }
+
+  function renderArchiveSummary(archive) {
+    if (!archive) return;
+    var totalEl = $("archive-total-count");
+    if (totalEl) totalEl.textContent = Number(archive.archive_count || 0).toLocaleString();
+    var tb = $("archive-batches-table").querySelector("tbody");
+    var batches = archive.recent_batches || [];
+    if (!batches.length) {
+      tb.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#94a3b8">暂无成功归档批次</td></tr>';
+      return;
+    }
+    tb.innerHTML = batches.map(function (b) {
+      var nos = b.order_nos || [];
+      var preview = nos.slice(0, 12).map(function (n) {
+        return "<code>" + esc(n) + "</code>";
+      }).join(" ");
+      if (nos.length > 12) preview += ' <span class="hint">…等 ' + nos.length + " 笔</span>";
+      return '<tr data-testid="archive-batch-row" data-batch-no="' + esc(b.batch_no) + '">' +
+        '<td data-testid="archive-batch-no-cell"><span class="batch-pill">' + esc(b.batch_no) + "</span></td>" +
+        '<td class="num">' + esc(b.order_count) + "</td>" +
+        "<td>" + esc(b.confirmed_text || (b.confirmed_at || "").replace("T", " ").slice(0, 19)) + "</td>" +
+        "<td>" + preview + "</td>" +
+        "</tr>";
+    }).join("");
+  }
+
+  function initArchive() {
+    if (!$("archive-card")) return;
+    $("archive-batch-no").value = genBatchNo();
+    // Wide deterministic defaults covering all seeded orders.
+    $("archive-start").value = "2000-01-01T00:00:00";
+    $("archive-end").value = "2099-12-31T23:59:59";
+
+    $("btn-archive-gen-batch").addEventListener("click", function () {
+      $("archive-batch-no").value = genBatchNo();
+    });
+    $("archive-batch-no").addEventListener("input", function () {
+      // Keep the 批号 column in sync with the chosen batch number.
+      if (archivePreviewData) renderArchivePreview(archivePreviewData);
+    });
+
+    $("btn-archive-preview").addEventListener("click", function () {
+      if (archiveBusy) return;
+      var batchNo = $("archive-batch-no").value.trim();
+      if (!batchNo) {
+        archiveMessage("err", "请先填写批号再预览（批号会显示在清单中）");
+        return;
+      }
+      setArchiveBusy(true);
+      archiveMessage("info", "正在查询最早的已完成订单…");
+      api("/api/archive/preview", archiveRangeBody())
+        .then(function (data) {
+          renderArchivePreview(data);
+          hideConflicts();
+          var n = (data.orders || []).length;
+          archiveMessage("ok", "预览完成：" + n + " 笔最早创建的已完成订单（预览未锁定订单，不同批号仍可预览到同一笔）。核对后点「确认归档」。");
+        })
+        .catch(function (err) {
+          archivePreviewData = null;
+          archiveMessage("err", "预览失败：" + esc(err.message || String(err)));
+        })
+        .finally(function () { setArchiveBusy(false); });
+    });
+
+    $("btn-archive-confirm").addEventListener("click", function () {
+      if (archiveBusy) return;
+      var batchNo = $("archive-batch-no").value.trim();
+      if (!batchNo) {
+        archiveMessage("err", "请先填写批号");
+        return;
+      }
+      var body = archiveRangeBody();
+      // Send the exact on-screen manifest when we have one; otherwise the
+      // server replays an existing batch or derives the range manifest.
+      if (archivePreviewData && (archivePreviewData.orders || []).length) {
+        body.orders = archivePreviewData.orders.map(function (o) {
+          return { id: o.id, order_no: o.order_no };
+        });
+      }
+      setArchiveBusy(true);
+      archiveMessage("info", "正在一个事务内搬移清单并核对冲突…");
+      api("/api/archive/confirm", body)
+        .then(function (data) {
+          hideConflicts();
+          renderArchiveResult(data);
+          archivePreviewData = null;
+          var n = data.count != null ? data.count : (data.orders || []).length;
+          var okMsg = "归档成功：" + (data.message || ("共 " + n + " 笔订单已移入归档表并从主表移除"));
+          archiveMessage("ok", "✅ " + esc(okMsg));
+          toast(okMsg, "success");
+          refresh();
+        })
+        .catch(function (err) {
+          var d = err.data || {};
+          if (err.code === "ARCHIVE_CONFLICT" || d.code === "ARCHIVE_CONFLICT" ||
+              (d.error && d.error.code === "ARCHIVE_CONFLICT")) {
+            renderConflicts(d);
+            archiveMessage("err", esc((d.error && d.error.message) || err.message ||
+              "存在冲突订单，整批未动"));
+            toast("归档冲突：有订单已被其它批次移走，整批未动", "error");
+          } else {
+            archiveMessage("err", "归档失败（两张表的改动应已回滚）：" +
+              esc(err.message || String(err)));
+            toast(err.message || "归档失败", "error");
+          }
+          refresh();
+        })
+        .finally(function () { setArchiveBusy(false); });
+    });
+
+    // Pure lookup of an already-confirmed batch (used after refresh).
+    $("btn-archive-replay").addEventListener("click", function () {
+      if (archiveBusy) return;
+      var batchNo = $("archive-batch-no").value.trim();
+      if (!batchNo) {
+        archiveMessage("err", "请先填写要查询的批号");
+        return;
+      }
+      setArchiveBusy(true);
+      archiveMessage("info", "正在按批号查询原始归档清单…");
+      fetch("/api/archive/status?batch_no=" + encodeURIComponent(batchNo))
+        .then(function (r) { return r.json().then(function (j) { return { status: r.status, body: j }; }); })
+        .then(function (res) {
+          if (res.status === 404 || res.body.found === false) {
+            archiveMessage("info", "批号 " + esc(batchNo) +
+              " 尚无成功归档记录。可先「预览」再「确认归档」；若该批号刚确认过，请稍后重试。");
+            $("archive-result").classList.add("hidden");
+            return;
+          }
+          if (!res.body.ok) throw new Error((res.body.error || {}).message || "查询失败");
+          hideConflicts();
+          renderArchiveResult(res.body);
+          archiveMessage("ok", "已找到批号 " + esc(batchNo) + " 的成功归档记录，以下为原始订单号（只读重放，未再次写库）。");
+        })
+        .catch(function (err) {
+          archiveMessage("err", "查询批号失败：" + esc(err.message || String(err)));
+        })
+        .finally(function () { setArchiveBusy(false); });
+    });
+  }
+
+  // -------------------------------------------------------------------------
   // Polling
   // -------------------------------------------------------------------------
 
@@ -418,6 +689,7 @@
     });
   }
 
+  initArchive();
   refresh();
   setInterval(refresh, 1500);
 })();

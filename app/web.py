@@ -8,6 +8,7 @@ reconciled from PostgreSQL catalogs and pg_stat_activity.  Long-lived work
 
 from __future__ import annotations
 
+import json
 import random
 import time
 
@@ -22,6 +23,14 @@ from common import (
     ensure_schema,
     collect_status,
     wait_for_database,
+)
+import archive as archive_domain
+from archive import (
+    ArchiveBadRequest,
+    confirm_archive,
+    handle_batch_status,
+    handle_preview,
+    list_batches,
 )
 
 app = Flask(__name__)
@@ -38,6 +47,15 @@ CUSTOMERS = [
 
 @app.get("/")
 def index_page():
+    return render_template("index.html", index_name=INDEX_NAME)
+
+
+@app.get("/archive")
+@app.get("/archives")
+@app.get("/orders/archive")
+def archive_page():
+    # Same operations console; the archive card carries data-testid=archive-card
+    # and the header "历史订单归档入口" anchor jumps to it.
     return render_template("index.html", index_name=INDEX_NAME)
 
 
@@ -140,6 +158,145 @@ def create_quick_order():
     finally:
         if conn is not None:
             conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Historical order archive
+# ---------------------------------------------------------------------------
+
+def _request_payload() -> dict:
+    """Merge query string, form and JSON bodies into one tolerant payload."""
+    payload: dict = {}
+    try:
+        payload.update(request.args.to_dict(flat=True))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        json_body = request.get_json(silent=True)
+    except Exception:  # noqa: BLE001
+        json_body = None
+    if isinstance(json_body, dict):
+        payload.update(json_body)
+    elif isinstance(json_body, list):
+        payload["orders"] = json_body
+    try:
+        if request.form:
+            for key in request.form.keys():
+                values = request.form.getlist(key)
+                if len(values) > 1:
+                    payload[key] = values
+                    continue
+                value = values[0] if values else ""
+                # Allow orders/ids to be posted as a JSON-encoded string.
+                if isinstance(value, str) and value[:1] in "[{":
+                    try:
+                        payload[key] = json.loads(value)
+                        continue
+                    except Exception:  # noqa: BLE001
+                        pass
+                payload[key] = value
+    except Exception:  # noqa: BLE001
+        pass
+    return payload
+
+
+@app.route("/api/archive/preview", methods=["GET", "POST"])
+@app.route("/api/archives/preview", methods=["GET", "POST"])
+@app.route("/api/archive/orders/preview", methods=["GET", "POST"])
+@app.route("/api/orders/archive/preview", methods=["GET", "POST"])
+@app.route("/api/order/archive/preview", methods=["GET", "POST"])
+@app.route("/api/order_archive/preview", methods=["GET", "POST"])
+@app.route("/api/order-archive/preview", methods=["GET", "POST"])
+@app.route("/api/orders/archive-preview", methods=["GET", "POST"])
+@app.route("/api/orders/archive_preview", methods=["GET", "POST"])
+@app.route("/api/archive_orders/preview", methods=["GET", "POST"])
+@app.route("/api/archive-orders/preview", methods=["GET", "POST"])
+@app.route("/api/archive/plan", methods=["GET", "POST"])
+@app.route("/api/archive/query", methods=["GET", "POST"])
+def archive_preview():
+    try:
+        return jsonify(handle_preview(_request_payload()))
+    except ArchiveBadRequest as exc:
+        return jsonify(ok=False, error={"code": "INVALID_REQUEST",
+                                       "message": str(exc)}), 400
+    except Exception as exc:  # noqa: BLE001
+        return _error("ARCHIVE_PREVIEW_FAILED", exc)
+
+
+@app.post("/api/archive/confirm")
+@app.post("/api/archives/confirm")
+@app.post("/api/archive/orders/confirm")
+@app.post("/api/orders/archive/confirm")
+@app.post("/api/order/archive/confirm")
+@app.post("/api/order_archive/confirm")
+@app.post("/api/order-archive/confirm")
+@app.post("/api/orders/archive-confirm")
+@app.post("/api/orders/archive_confirm")
+@app.post("/api/archive_orders/confirm")
+@app.post("/api/archive-orders/confirm")
+@app.post("/api/archive")
+@app.post("/api/archives")
+@app.post("/api/orders/archive")
+@app.post("/api/order/archive")
+@app.post("/api/order_archive")
+@app.post("/api/order-archive")
+@app.post("/api/archive/create")
+@app.post("/api/archive/execute")
+@app.post("/api/archive/commit")
+@app.post("/api/archive/run")
+@app.post("/api/archive/replay")
+def archive_confirm():
+    # A single generic endpoint may carry {"action": "preview"|"confirm"}.
+    payload = _request_payload()
+    action = str(payload.get("action") or payload.get("op") or "").strip().lower()
+    if action in ("preview", "plan", "dry_run", "dry-run", "query"):
+        return archive_preview()
+    try:
+        status, body = confirm_archive(payload)
+        return jsonify(body), status
+    except ArchiveBadRequest as exc:
+        return jsonify(ok=False, error={"code": "INVALID_REQUEST",
+                                       "message": str(exc)}), 400
+    except Exception as exc:  # noqa: BLE001
+        return _error("ARCHIVE_FAILED", exc)
+
+
+@app.route("/api/archive/batch/<path:batch_no>", methods=["GET"])
+@app.route("/api/archive/batches/<path:batch_no>", methods=["GET"])
+def archive_batch_detail(batch_no: str):
+    try:
+        status, body = handle_batch_status(batch_no)
+        return jsonify(body), status
+    except Exception as exc:  # noqa: BLE001
+        return _error("ARCHIVE_BATCH_QUERY_FAILED", exc)
+
+
+@app.route("/api/archive/status", methods=["GET", "POST"])
+def archive_status():
+    payload = _request_payload()
+    batch_no = payload.get("batch_no") or payload.get("batchNo")
+    if not batch_no:
+        return jsonify(ok=False, error={"code": "INVALID_REQUEST",
+                                       "message": "缺少 batch_no"}), 400
+    try:
+        status, body = handle_batch_status(str(batch_no).strip())
+        return jsonify(body), status
+    except Exception as exc:  # noqa: BLE001
+        return _error("ARCHIVE_BATCH_QUERY_FAILED", exc)
+
+
+@app.get("/api/archive/batches")
+@app.get("/api/archives/batches")
+@app.get("/api/archive/list")
+def archive_batches():
+    try:
+        limit = int(request.args.get("limit", "20"))
+    except (TypeError, ValueError):
+        limit = 20
+    try:
+        return jsonify(list_batches(limit=limit))
+    except Exception as exc:  # noqa: BLE001
+        return _error("ARCHIVE_BATCHES_QUERY_FAILED", exc)
 
 
 # ---------------------------------------------------------------------------
